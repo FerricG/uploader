@@ -1,73 +1,85 @@
-# React + TypeScript + Vite
+# Uploader Site
 
-This template provides a minimal setup to get React working in Vite with HMR and some ESLint rules.
+A specialized content management interface built to update media assets and structured metadata directly to a remote GitHub repository.
 
-Currently, two official plugins are available:
+This application provides a streamlined dashboard for uploading images, audio files, and customized text inputs. Rather than relying on a traditional database, the backend uses the GitHub API to securely commit these updates directly into the codebase of a companion project (`10Unknownboy/love-os-ogg`).
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Babel](https://babeljs.io/) for Fast Refresh
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/) for Fast Refresh
+## Key Features
 
-## React Compiler
+*   **Media Management:** Upload multiple image and audio files simultaneously. The system automatically structures and names the files to align with the destination repository's expectations.
+*   **Structured Metadata:** Update granular details including song titles, artists, and dynamic statistic tiles directly from the interface.
+*   **Direct Repository Commits:** Bypasses conventional storage by utilizing the GitHub REST API to securely commit files directly to the `main` branch.
+*   **Serverless Infrastructure:** Built on Vercel Serverless Functions, ensuring reliable and scalable API execution without the need to maintain an active backend server.
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## Technology Stack
 
-## Expanding the ESLint configuration
+*   **Frontend Library:** React 19
+*   **Build Tool:** Vite
+*   **Language:** TypeScript
+*   **Styling:** Tailwind CSS
+*   **Backend Environment:** Vercel Serverless Functions (Node.js)
+*   **Multipart Parsing:** Multer
+*   **GitHub Integration:** Octokit
 
-If you are developing a production application, we recommend updating the configuration to enable type-aware lint rules:
+## Directory Structure
 
-```js
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-
-      // Remove tseslint.configs.recommended and replace with this
-      tseslint.configs.recommendedTypeChecked,
-      // Alternatively, use this for stricter rules
-      tseslint.configs.strictTypeChecked,
-      // Optionally, add this for stylistic rules
-      tseslint.configs.stylisticTypeChecked,
-
-      // Other configs...
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+```text
+uploader/
+├── api/
+│   └── upload.ts       # Serverless function handling uploads and GitHub commits
+├── src/
+│   ├── App.tsx         # Main application interface and state management
+│   ├── index.css       # Tailwind CSS imports and global styles
+│   └── main.tsx        # React entry point
+├── package.json        # Project metadata and dependencies
+└── vite.config.ts      # Vite configuration
 ```
 
-You can also install [eslint-plugin-react-x](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-x) and [eslint-plugin-react-dom](https://github.com/Rel1cx/eslint-react/tree/main/packages/plugins/eslint-plugin-react-dom) for React-specific lint rules:
+## Getting Started
 
-```js
-// eslint.config.js
-import reactX from 'eslint-plugin-react-x'
-import reactDom from 'eslint-plugin-react-dom'
+### Prerequisites
 
-export default defineConfig([
-  globalIgnores(['dist']),
-  {
-    files: ['**/*.{ts,tsx}'],
-    extends: [
-      // Other configs...
-      // Enable lint rules for React
-      reactX.configs['recommended-typescript'],
-      // Enable lint rules for React DOM
-      reactDom.configs.recommended,
-    ],
-    languageOptions: {
-      parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
-        tsconfigRootDir: import.meta.dirname,
-      },
-      // other options...
-    },
-  },
-])
+*   Node.js (LTS version recommended)
+*   A GitHub Personal Access Token (PAT) with `repo` permissions to allow file commits.
+
+### Installation
+
+1.  Clone the project repository to your local machine.
+2.  Navigate to the project directory and install the required dependencies:
+
+```bash
+npm install
 ```
+
+3.  Configure your environment variables. Create a `.env` file in the root of the project and add your GitHub token:
+
+```env
+GITHUB_PAT=your_personal_access_token
+```
+
+### Development
+
+To run the frontend development server:
+
+```bash
+npm run dev
+```
+
+*Important Note: Because the API relies on Vercel Serverless Functions (located in the `api/` directory), using standard `npm run dev` will only start the Vite frontend. To test the upload functionality locally, it is highly recommended to use the Vercel CLI.*
+
+```bash
+npm i -g vercel
+vercel dev
+```
+
+### Production Build
+
+To compile the application for production deployment:
+
+```bash
+npm run build
+```
+
+## Deployment
+
+The architecture is strictly designed for Vercel. Deploying via the Vercel dashboard or CLI will automatically configure the frontend build and initialize the serverless endpoints within the `api` directory. Ensure your `GITHUB_PAT` is added to the Vercel Environment Variables configuration prior to deployment.
