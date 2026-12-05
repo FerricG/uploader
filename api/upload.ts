@@ -1,159 +1,349 @@
-import { VercelRequest, VercelResponse } from '@vercel/node';
-import { Octokit } from 'octokit';
+import 'dotenv/config';
+import type { VercelRequest, VercelResponse } from '@vercel/node';
 import multer from 'multer';
+import { Octokit } from 'octokit';
+import {
+  ApiError,
+  EXPECTED_IMAGE_NAMES,
+  EXPECTED_SONG_NAMES,
+  METADATA_PATH,
+  buildCombinedMetadata,
+  getGitHubConfig,
+  mapGitHubError,
+  parseSlotIndices,
+  parseStringArray,
+  verifyUploadSecret,
+  type CombinedMetadata,
+} from './_lib/uploadHelpers.js';
 
-const storage = multer.memoryStorage();
-const upload = multer({ storage });
-const octokit = new Octokit({ auth: process.env.GITHUB_PAT });
+export const config = {
+  api: {
+    bodyParser: false,
+  },
+};
 
-function runMiddleware(req: any, res: any, fn: any) {
-  return new Promise((resolve, reject) => {
-    fn(req, res, (result: any) => {
-      if (result instanceof Error) {
-        console.error('Multer middleware error:', result);
-        reject(result);
-      } else {
-        console.log('Multer middleware completed');
-        resolve(result);
+const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB per file (Vercel serverless payload limit is 4.5 MB)
+const MAX_FILES_TOTAL = EXPECTED_IMAGE_NAMES.length + EXPECTED_SONG_NAMES.length;
+
+const ALLOWED_IMAGE_EXT = /\.(jpe?g|png|webp|gif|avif)$/i;
+const ALLOWED_AUDIO_EXT = /\.(mp3|wav|ogg|m4a|aac|flac)$/i;
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_FILE_SIZE_BYTES,
+    files: MAX_FILES_TOTAL,
+  },
+  fileFilter: (_req, file, cb) => {
+    if (file.fieldname === 'images') {
+      const ok = file.mimetype.startsWith('image/') || ALLOWED_IMAGE_EXT.test(file.originalname);
+      if (!ok) {
+        cb(new ApiError(400, 'INVALID_FILE_TYPE', `Unsupported image file: ${file.originalname}`));
+        return;
       }
+      cb(null, true);
+      return;
+    }
+
+    if (file.fieldname === 'songs') {
+      const ok = file.mimetype.startsWith('audio/') || ALLOWED_AUDIO_EXT.test(file.originalname);
+      if (!ok) {
+        cb(new ApiError(400, 'INVALID_FILE_TYPE', `Unsupported audio file: ${file.originalname}`));
+        return;
+      }
+      cb(null, true);
+      return;
+    }
+
+    cb(new ApiError(400, 'UNEXPECTED_FIELD', `Unexpected upload field: ${file.fieldname}`));
+  },
+});
+
+type MultipartFiles = {
+  images?: Express.Multer.File[];
+  songs?: Express.Multer.File[];
+};
+
+function runMultipartUpload(req: VercelRequest, res: VercelResponse): Promise<void> {
+  const middleware = upload.fields([
+    { name: 'images', maxCount: EXPECTED_IMAGE_NAMES.length },
+    { name: 'songs', maxCount: EXPECTED_SONG_NAMES.length },
+  ]);
+
+  return new Promise((resolve, reject) => {
+    middleware(req as never, res as never, (err: unknown) => {
+      if (!err) {
+        resolve();
+        return;
+      }
+      if (err instanceof multer.MulterError) {
+        if (err.code === 'LIMIT_FILE_SIZE') {
+          reject(
+            new ApiError(
+              413,
+              'FILE_TOO_LARGE',
+              `File exceeds the ${Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024))} MB per-file limit.`,
+            ),
+          );
+          return;
+        }
+        reject(new ApiError(400, 'UPLOAD_PARSE_ERROR', err.message));
+        return;
+      }
+      reject(err);
     });
   });
 }
 
-export default async function handler(req: VercelRequest, res: VercelResponse) {
+async function fetchExistingMetadata(
+  octokit: Octokit,
+  owner: string,
+  repo: string,
+  branch: string,
+): Promise<Partial<CombinedMetadata> | null> {
+  try {
+    const { data } = await octokit.rest.repos.getContent({
+      owner,
+      repo,
+      path: METADATA_PATH,
+      ref: branch,
+    });
+
+    if (!Array.isArray(data) && 'content' in data && typeof data.content === 'string') {
+      const decoded = Buffer.from(data.content, 'base64').toString('utf8');
+      return JSON.parse(decoded) as Partial<CombinedMetadata>;
+    }
+    return null;
+  } catch (error) {
+    const status = (error as { status?: number })?.status;
+    // Only treat 404 as "metadata.json does not exist yet"; surface auth/network errors.
+    if (status === 404) {
+      return null;
+    }
+    throw mapGitHubError(error);
+  }
+}
+
+interface PendingFile {
+  path: string;
+  contentBase64: string;
+}
+
+async function commitFilesAtomically(
+  octokit: Octokit,
+  owner: string,
+  repo: string,
+  branch: string,
+  files: PendingFile[],
+  message: string,
+): Promise<{ commitSha: string; commitUrl: string }> {
+  try {
+    const { data: refData } = await octokit.rest.git.getRef({
+      owner,
+      repo,
+      ref: `heads/${branch}`,
+    });
+    const latestCommitSha = refData.object.sha;
+
+    const { data: commitData } = await octokit.rest.git.getCommit({
+      owner,
+      repo,
+      commit_sha: latestCommitSha,
+    });
+    const baseTreeSha = commitData.tree.sha;
+
+    const treeItems = await Promise.all(
+      files.map(async (file) => {
+        const { data: blob } = await octokit.rest.git.createBlob({
+          owner,
+          repo,
+          content: file.contentBase64,
+          encoding: 'base64',
+        });
+        return {
+          path: file.path,
+          mode: '100644' as const,
+          type: 'blob' as const,
+          sha: blob.sha,
+        };
+      }),
+    );
+
+    const { data: newTree } = await octokit.rest.git.createTree({
+      owner,
+      repo,
+      base_tree: baseTreeSha,
+      tree: treeItems,
+    });
+
+    const { data: newCommit } = await octokit.rest.git.createCommit({
+      owner,
+      repo,
+      message,
+      tree: newTree.sha,
+      parents: [latestCommitSha],
+    });
+
+    await octokit.rest.git.updateRef({
+      owner,
+      repo,
+      ref: `heads/${branch}`,
+      sha: newCommit.sha,
+    });
+
+    return {
+      commitSha: newCommit.sha,
+      commitUrl: newCommit.html_url,
+    };
+  } catch (error) {
+    throw mapGitHubError(error);
+  }
+}
+
+export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
+  const ghConfig = getGitHubConfig();
+
+  if (req.method === 'GET') {
+    res.status(200).json({
+      ok: true,
+      githubConfigured: Boolean(ghConfig.token),
+      requiresSecret: Boolean(ghConfig.uploadSecret),
+      target: {
+        owner: ghConfig.owner,
+        repo: ghConfig.repo,
+        branch: ghConfig.branch,
+      },
+      limits: {
+        maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
+        maxImages: EXPECTED_IMAGE_NAMES.length,
+        maxSongs: EXPECTED_SONG_NAMES.length,
+      },
+    });
+    return;
+  }
+
   if (req.method !== 'POST') {
-    console.warn(`Invalid request method: ${req.method}`);
-    res.status(405).send('Method Not Allowed');
+    res.setHeader('Allow', 'GET, POST');
+    res.status(405).json({ error: 'Method Not Allowed', code: 'METHOD_NOT_ALLOWED' });
     return;
   }
 
   try {
-    await runMiddleware(req, res, upload.fields([{ name: 'images' }, { name: 'songs' }]));
-    console.log('Files parsed:', {
-      images: req.files?.images?.length || 0,
-      songs: req.files?.songs?.length || 0,
+    if (!verifyUploadSecret(ghConfig.uploadSecret, req.headers['x-upload-secret'], req.headers.authorization)) {
+      throw new ApiError(401, 'UNAUTHORIZED', 'Invalid or missing upload secret.');
+    }
+
+    if (!ghConfig.token) {
+      throw new ApiError(
+        503,
+        'GITHUB_PAT_MISSING',
+        'Server configuration error: GITHUB_PAT is not configured. Add a valid GitHub Personal Access Token to your environment variables.',
+      );
+    }
+
+    await runMultipartUpload(req, res);
+
+    const files = ((req as unknown as { files?: MultipartFiles }).files ?? {}) as MultipartFiles;
+    const images = files.images ?? [];
+    const songs = files.songs ?? [];
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const songTitles = parseStringArray(body.songTitles, 'songTitles');
+    const songArtists = parseStringArray(body.songArtists, 'songArtists');
+    const statsValues = parseStringArray(body.statsValues, 'statsValues');
+
+    const imageSlots = parseSlotIndices(
+      body.imageSlots,
+      images.length,
+      EXPECTED_IMAGE_NAMES.length,
+      'imageSlots',
+    );
+    const songSlots = parseSlotIndices(
+      body.songSlots,
+      songs.length,
+      EXPECTED_SONG_NAMES.length,
+      'songSlots',
+    );
+
+    const hasMetadataChanges =
+      songTitles.some((v) => v.length > 0) ||
+      songArtists.some((v) => v.length > 0) ||
+      statsValues.some((v) => v.length > 0);
+
+    if (images.length === 0 && songs.length === 0 && !hasMetadataChanges) {
+      throw new ApiError(
+        400,
+        'EMPTY_UPLOAD',
+        'Please select at least one image, song, or metadata field to update.',
+      );
+    }
+
+    const octokit = new Octokit({ auth: ghConfig.token });
+
+    const existingMetadata = await fetchExistingMetadata(
+      octokit,
+      ghConfig.owner,
+      ghConfig.repo,
+      ghConfig.branch,
+    );
+
+    const combinedMetadata = buildCombinedMetadata(
+      existingMetadata,
+      songTitles,
+      songArtists,
+      statsValues,
+    );
+
+    const pendingFiles: PendingFile[] = [
+      {
+        path: METADATA_PATH,
+        contentBase64: Buffer.from(JSON.stringify(combinedMetadata, null, 2), 'utf8').toString('base64'),
+      },
+    ];
+
+    images.forEach((file, idx) => {
+      const slot = imageSlots[idx];
+      pendingFiles.push({
+        path: `public/files/database/images/${EXPECTED_IMAGE_NAMES[slot]}`,
+        contentBase64: file.buffer.toString('base64'),
+      });
     });
 
-    const owner = '10Unknownboy';
-    const repo = 'love-os-ogg';
-    const branch = 'main';
+    songs.forEach((file, idx) => {
+      const slot = songSlots[idx];
+      pendingFiles.push({
+        path: `public/files/database/songs/${EXPECTED_SONG_NAMES[slot]}`,
+        contentBase64: file.buffer.toString('base64'),
+      });
+    });
 
-    async function getFileSha(path: string) {
-      try {
-        const { data } = await octokit.rest.repos.getContent({ owner, repo, path, ref: branch });
-        console.log(`SHA found for ${path}`);
-        return (data as any).sha;
-      } catch (error) {
-        console.warn(`SHA not found for ${path}, treating as new file`);
-        return null;
-      }
-    }
+    const commitSummaryParts: string[] = [];
+    if (images.length > 0) commitSummaryParts.push(`${images.length} image(s)`);
+    if (songs.length > 0) commitSummaryParts.push(`${songs.length} song(s)`);
+    if (hasMetadataChanges) commitSummaryParts.push('metadata');
 
-    async function commitFile(path: string, content: Buffer | string, message: string) {
-      try {
-        const base64Content = typeof content === 'string'
-          ? Buffer.from(content).toString('base64')
-          : content.toString('base64');
-        const sha = await getFileSha(path);
-        await octokit.rest.repos.createOrUpdateFileContents({
-          owner,
-          repo,
-          path,
-          message,
-          content: base64Content,
-          sha: sha || undefined,
-          branch,
-        });
-        console.log(`Committed file ${path}`);
-      } catch (error) {
-        console.error(`Commit failed for file ${path}:`, error);
-        throw error;
-      }
-    }
+    const commitMessage = `Update ${commitSummaryParts.join(', ')} via uploader`;
+    const { commitSha, commitUrl } = await commitFilesAtomically(
+      octokit,
+      ghConfig.owner,
+      ghConfig.repo,
+      ghConfig.branch,
+      pendingFiles,
+      commitMessage,
+    );
 
-    const expectedImageNames = [
-      "collage.jpg",
-      "memory1.jpg",
-      "memory2.jpg",
-      "memory3.jpg",
-      "memory4.jpg",
-      "memory5.jpg",
-      "memory6.jpg",
-    ];
-
-    const songTitles = req.body.songTitles ? JSON.parse(req.body.songTitles) : [];
-    const songArtists = req.body.songArtists ? JSON.parse(req.body.songArtists) : [];
-    // New stats values sent as JSON string in request body
-    const statsValues = req.body.statsValues ? JSON.parse(req.body.statsValues) : [];
-
-    console.log('Parsed song titles:', songTitles);
-    console.log('Parsed song artists:', songArtists);
-    console.log('Parsed stats values:', statsValues);
-
-    // Build song metadata array
-    const songMetadata = expectedImageNames.map((_, idx) => ({
-      title: songTitles[idx] || '',
-      artist: songArtists[idx] || '',
-      filename: `song${idx + 1}.mp3`,
-    }));
-
-    // Fixed stats tiles data except value, which is replaced by uploader inputs
-    const statsTiles = [
-      { title: "Days Together", subtitle: "and counting... 💕", icon: "📅", type: "counter" },
-      { title: "Relationship Started", subtitle: "best decision ever", icon: "🌟", type: "date" },
-      { title: "First Date", subtitle: "Christmas magic ✨", icon: "🎄", type: "date" },
-      { title: "First Kiss", subtitle: "butterflies everywhere", icon: "💋", type: "location" },
-      { title: "First Hug", subtitle: "home in your arms", icon: "🤗", type: "location" },
-      { title: "Best Day", subtitle: "guess what happened... 😉", icon: "🎉", type: "date" },
-      { title: "Most Used Word", subtitle: "so stubborn! 😂", icon: "💬", type: "text" },
-      { title: "Total Messages", subtitle: "never running out of words", icon: "📱", type: "progress", max: 700000 },
-      { title: "Her Words", subtitle: "always has more to say 💖", icon: "👩‍💋‍👨", type: "progress", max: 40000 },
-      { title: "His Words", subtitle: "quality over quantity 😎", icon: "👨‍💋‍👩", type: "progress", max: 40000 },
-      { title: "Reels Shared", subtitle: "sharing laughs daily", icon: "🎬", type: "progress", max: 20000 },
-      { title: "Love Count", subtitle: "never enough I love yous", icon: "❤️", type: "progress", max: 15000 },
-    ];
-
-    // Merge stats tiles with uploaded values from uploader
-    const statsMetadata = statsTiles.map((tile, i) => ({
-      ...tile,
-      value: statsValues[i] || "xyz"
-    }));
-
-    // Combine all metadata into one array or object as needed for your frontend
-    const combinedMetadata = {
-      songs: songMetadata,
-      stats: statsMetadata,
-    };
-
-    const metadataPath = 'public/files/database/metadata.json';
-    await commitFile(metadataPath, JSON.stringify(combinedMetadata, null, 2), 'Update combined metadata');
-
-    // Commit images
-    const images = (req.files as any).images || [];
-    for (let i = 0; i < images.length && i < expectedImageNames.length; i++) {
-      const path = `public/files/database/images/${expectedImageNames[i]}`;
-      await commitFile(path, images[i].buffer, `Add/update image ${expectedImageNames[i]}`);
-    }
-
-    // Commit songs
-    const expectedSongNames = [
-      "song1.mp3",
-      "song2.mp3",
-      "song3.mp3",
-      "song4.mp3",
-      "song5.mp3",
-      "song6.mp3",
-    ];
-    const songs = (req.files as any).songs || [];
-    for (let i = 0; i < songs.length && i < expectedSongNames.length; i++) {
-      const path = `public/files/database/songs/${expectedSongNames[i]}`;
-      await commitFile(path, songs[i].buffer, `Add/update song ${expectedSongNames[i]}`);
-    }
-
-    res.status(200).json({ message: 'Files and metadata uploaded to GitHub successfully.' });
-
+    res.status(200).json({
+      message: 'Files and metadata uploaded to GitHub successfully.',
+      commitSha,
+      commitUrl,
+      filesCommitted: pendingFiles.map((f) => f.path),
+    });
   } catch (error) {
-    console.error('Upload error:', error);
-    res.status(500).json({ error: error instanceof Error ? error.message : String(error) });
+    const apiError = error instanceof ApiError ? error : mapGitHubError(error);
+    console.error(`[upload] ${apiError.code} (${apiError.statusCode}): ${apiError.message}`);
+    res.status(apiError.statusCode).json({
+      error: apiError.message,
+      code: apiError.code,
+    });
   }
 }

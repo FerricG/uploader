@@ -1,85 +1,53 @@
 # Uploader Site
 
-A specialized content management interface built to update media assets and structured metadata directly to a remote GitHub repository.
-
-This application provides a streamlined dashboard for uploading images, audio files, and customized text inputs. Rather than relying on a traditional database, the backend uses the GitHub API to securely commit these updates directly into the codebase of a companion project (`10Unknownboy/love-os-ogg`).
+A specialized content management interface built to update media assets and structured metadata directly to a remote GitHub repository (`10Unknownboy/love-os-ogg` by default) in a single atomic commit.
 
 ## Key Features
 
-*   **Media Management:** Upload multiple image and audio files simultaneously. The system automatically structures and names the files to align with the destination repository's expectations.
-*   **Structured Metadata:** Update granular details including song titles, artists, and dynamic statistic tiles directly from the interface.
-*   **Direct Repository Commits:** Bypasses conventional storage by utilizing the GitHub REST API to securely commit files directly to the `main` branch.
-*   **Serverless Infrastructure:** Built on Vercel Serverless Functions, ensuring reliable and scalable API execution without the need to maintain an active backend server.
-
-## Technology Stack
-
-*   **Frontend Library:** React 19
-*   **Build Tool:** Vite
-*   **Language:** TypeScript
-*   **Styling:** Tailwind CSS
-*   **Backend Environment:** Vercel Serverless Functions (Node.js)
-*   **Multipart Parsing:** Multer
-*   **GitHub Integration:** Octokit
-
-## Directory Structure
-
-```text
-uploader/
-├── api/
-│   └── upload.ts       # Serverless function handling uploads and GitHub commits
-├── src/
-│   ├── App.tsx         # Main application interface and state management
-│   ├── index.css       # Tailwind CSS imports and global styles
-│   └── main.tsx        # React entry point
-├── package.json        # Project metadata and dependencies
-└── vite.config.ts      # Vite configuration
-```
+* **Slot-Based Media Management:** Assign or bulk-select up to 7 images (`collage.jpg`, `memory1.jpg`–`memory6.jpg`) with live previews and up to 6 audio tracks (`song1.mp3`–`song6.mp3`).
+* **Non-Destructive Metadata Updates:** Update song titles, artists, and statistic tiles. Blank fields automatically preserve existing values in `public/files/database/metadata.json`.
+* **Atomic Repository Commits:** Uses the GitHub Git Data API to commit all updated files and `metadata.json` in a single atomic commit.
+* **Production Hardening:** Validates `GITHUB_PAT`, enforces file type/size limits, supports optional `UPLOAD_SECRET` authentication, and maps GitHub API errors into clear diagnostics.
 
 ## Getting Started
 
 ### Prerequisites
 
-*   Node.js (LTS version recommended)
-*   A GitHub Personal Access Token (PAT) with `repo` permissions to allow file commits.
+* Node.js (v20+ recommended)
+* A GitHub Personal Access Token (PAT):
+  * **Classic PAT:** `repo` scope
+  * **Fine-grained PAT:** `Contents: Read and write` permission on the target repository
 
 ### Installation
 
-1.  Clone the project repository to your local machine.
-2.  Navigate to the project directory and install the required dependencies:
-
 ```bash
 npm install
+cp .env.example .env
 ```
 
-3.  Configure your environment variables. Create a `.env` file in the root of the project and add your GitHub token:
-
-```env
-GITHUB_PAT=your_personal_access_token
-```
+Edit `.env` and set `GITHUB_PAT` (and optionally `UPLOAD_SECRET`, `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_BRANCH`).
 
 ### Development
 
-To run the frontend development server:
-
-```bash
-npm run dev
-```
-
-*Important Note: Because the API relies on Vercel Serverless Functions (located in the `api/` directory), using standard `npm run dev` will only start the Vite frontend. To test the upload functionality locally, it is highly recommended to use the Vercel CLI.*
+Because `/api/upload` is a Vercel Serverless Function, use the Vercel CLI to run both frontend and backend locally:
 
 ```bash
 npm i -g vercel
 vercel dev
 ```
 
-### Production Build
-
-To compile the application for production deployment:
+### Build, Lint, Typecheck & Test
 
 ```bash
+npm run lint
 npm run build
+npm test
 ```
 
-## Deployment
+## Troubleshooting `Bad credentials`
 
-The architecture is strictly designed for Vercel. Deploying via the Vercel dashboard or CLI will automatically configure the frontend build and initialize the serverless endpoints within the `api` directory. Ensure your `GITHUB_PAT` is added to the Vercel Environment Variables configuration prior to deployment.
+If you see `GitHub authentication failed (Bad credentials)`:
+
+1. Verify `GITHUB_PAT` is set in `.env` (local) or **Vercel Project Settings -> Environment Variables** (production), and redeploy after changing Vercel env vars.
+2. Ensure the token has not expired or been revoked, and has no extra spaces or surrounding quotes.
+3. Confirm the token has `repo` (classic) or `Contents: Read and write` (fine-grained) access to `GITHUB_OWNER/GITHUB_REPO`.
