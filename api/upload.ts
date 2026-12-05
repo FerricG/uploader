@@ -22,7 +22,6 @@ export const config = {
   },
 };
 
-const MAX_FILE_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB per file (Vercel serverless payload limit is 4.5 MB)
 const MAX_FILES_TOTAL = EXPECTED_IMAGE_NAMES.length + EXPECTED_SONG_NAMES.length;
 
 const ALLOWED_IMAGE_EXT = /\.(jpe?g|png|webp|gif|avif)$/i;
@@ -31,7 +30,6 @@ const ALLOWED_AUDIO_EXT = /\.(mp3|wav|ogg|m4a|aac|flac)$/i;
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: MAX_FILE_SIZE_BYTES,
     files: MAX_FILES_TOTAL,
   },
   fileFilter: (_req, file, cb) => {
@@ -77,16 +75,6 @@ function runMultipartUpload(req: VercelRequest, res: VercelResponse): Promise<vo
         return;
       }
       if (err instanceof multer.MulterError) {
-        if (err.code === 'LIMIT_FILE_SIZE') {
-          reject(
-            new ApiError(
-              413,
-              'FILE_TOO_LARGE',
-              `File exceeds the ${Math.round(MAX_FILE_SIZE_BYTES / (1024 * 1024))} MB per-file limit.`,
-            ),
-          );
-          return;
-        }
         reject(new ApiError(400, 'UPLOAD_PARSE_ERROR', err.message));
         return;
       }
@@ -214,7 +202,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         branch: ghConfig.branch,
       },
       limits: {
-        maxFileSizeBytes: MAX_FILE_SIZE_BYTES,
         maxImages: EXPECTED_IMAGE_NAMES.length,
         maxSongs: EXPECTED_SONG_NAMES.length,
       },

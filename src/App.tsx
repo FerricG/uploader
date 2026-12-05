@@ -34,8 +34,6 @@ const STATS_TILE_META = [
   { title: 'Love Count', type: 'progress', icon: '❤️' },
 ] as const;
 
-const VERCEL_SAFE_PAYLOAD_BYTES = 4.2 * 1024 * 1024; // Leave headroom under Vercel's 4.5 MB limit
-
 interface ServerStatus {
   ok: boolean;
   githubConfigured: boolean;
@@ -125,10 +123,8 @@ export default function Uploader() {
     songArtists.some((v) => v.trim().length > 0) ||
     statsValues.some((v) => v.trim().length > 0);
 
-  const payloadTooLarge = totalBytes > VERCEL_SAFE_PAYLOAD_BYTES;
   const canSubmit =
     !uploading &&
-    !payloadTooLarge &&
     (selectedImagesCount > 0 || selectedSongsCount > 0 || hasMetadataChanges);
 
   const handleSingleImageChange = (index: number, file: File | null) => {
@@ -497,15 +493,9 @@ export default function Uploader() {
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div className="text-xs text-slate-400">
                 Total file payload:{' '}
-                <span className={payloadTooLarge ? 'text-rose-400 font-semibold' : 'text-slate-200 font-medium'}>
+                <span className="text-slate-200 font-medium">
                   {formatBytes(totalBytes)}
-                </span>{' '}
-                / {formatBytes(VERCEL_SAFE_PAYLOAD_BYTES)} max per upload
-                {payloadTooLarge && (
-                  <p className="text-rose-400 mt-1">
-                    Payload exceeds Vercel&apos;s serverless body limit. Upload fewer files per batch.
-                  </p>
-                )}
+                </span>
               </div>
 
               <button
