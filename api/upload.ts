@@ -10,6 +10,7 @@ import {
   buildCombinedMetadata,
   getGitHubConfig,
   mapGitHubError,
+  parseMetadataObject,
   parseSlotIndices,
   parseStringArray,
   verifyUploadSecret,
@@ -104,7 +105,6 @@ async function fetchExistingMetadata(
     return null;
   } catch (error) {
     const status = (error as { status?: number })?.status;
-    // Only treat 404 as "metadata.json does not exist yet"; surface auth/network errors.
     if (status === 404) {
       return null;
     }
@@ -192,6 +192,31 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   const ghConfig = getGitHubConfig();
 
   if (req.method === 'GET') {
+    const includeMetadata = req.query?.includeMetadata === '1';
+    let metadata: Partial<CombinedMetadata> | null = null;
+    let metadataError: string | undefined;
+
+    if (includeMetadata) {
+      if (!verifyUploadSecret(ghConfig.uploadSecret, req.headers['x-upload-secret'], req.headers.authorization)) {
+        res.status(401).json({ error: 'Invalid or missing upload secret.', code: 'UNAUTHORIZED' });
+        return;
+      }
+
+      if (!ghConfig.token) {
+        res.status(503).json({ error: 'GITHUB_PAT is not configured.', code: 'GITHUB_PAT_MISSING' });
+        return;
+      }
+
+      try {
+        const octokit = new Octokit({ auth: ghConfig.token });
+        metadata = await fetchExistingMetadata(octokit, ghConfig.owner, ghConfig.repo, ghConfig.branch);
+      } catch (err) {
+        const apiError = err instanceof ApiError ? err : mapGitHubError(err);
+        res.status(apiError.statusCode).json({ error: apiError.message, code: apiError.code });
+        return;
+      }
+    }
+
     res.status(200).json({
       ok: true,
       githubConfigured: Boolean(ghConfig.token),
@@ -205,6 +230,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
         maxImages: EXPECTED_IMAGE_NAMES.length,
         maxSongs: EXPECTED_SONG_NAMES.length,
       },
+      ...(includeMetadata ? { metadata, metadataError } : {}),
     });
     return;
   }
@@ -238,6 +264,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const songTitles = parseStringArray(body.songTitles, 'songTitles');
     const songArtists = parseStringArray(body.songArtists, 'songArtists');
     const statsValues = parseStringArray(body.statsValues, 'statsValues');
+    const incomingMetadata = parseMetadataObject(body.metadata);
 
     const imageSlots = parseSlotIndices(
       body.imageSlots,
@@ -252,16 +279,16 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       'songSlots',
     );
 
-    const hasMetadataChanges =
+    const hasLegacyMetadataChanges =
       songTitles.some((v) => v.length > 0) ||
       songArtists.some((v) => v.length > 0) ||
       statsValues.some((v) => v.length > 0);
 
-    if (images.length === 0 && songs.length === 0 && !hasMetadataChanges) {
+    if (images.length === 0 && songs.length === 0 && !hasLegacyMetadataChanges && !incomingMetadata) {
       throw new ApiError(
         400,
         'EMPTY_UPLOAD',
-        'Please select at least one image, song, or metadata field to update.',
+        'Please select at least one image, song, or content change to upload.',
       );
     }
 
@@ -279,14 +306,17 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
       songTitles,
       songArtists,
       statsValues,
+      incomingMetadata,
     );
 
-    const pendingFiles: PendingFile[] = [
-      {
+    const pendingFiles: PendingFile[] = [];
+
+    if (hasLegacyMetadataChanges || incomingMetadata !== null || !existingMetadata) {
+      pendingFiles.push({
         path: METADATA_PATH,
         contentBase64: Buffer.from(JSON.stringify(combinedMetadata, null, 2), 'utf8').toString('base64'),
-      },
-    ];
+      });
+    }
 
     images.forEach((file, idx) => {
       const slot = imageSlots[idx];
@@ -307,7 +337,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     const commitSummaryParts: string[] = [];
     if (images.length > 0) commitSummaryParts.push(`${images.length} image(s)`);
     if (songs.length > 0) commitSummaryParts.push(`${songs.length} song(s)`);
-    if (hasMetadataChanges) commitSummaryParts.push('metadata');
+    if (hasLegacyMetadataChanges || incomingMetadata !== null) commitSummaryParts.push('site content');
 
     const commitMessage = `Update ${commitSummaryParts.join(', ')} via uploader`;
     const { commitSha, commitUrl } = await commitFilesAtomically(
@@ -320,7 +350,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     );
 
     res.status(200).json({
-      message: 'Files and metadata uploaded to GitHub successfully.',
+      message: 'Files and site content uploaded to GitHub successfully.',
       commitSha,
       commitUrl,
       filesCommitted: pendingFiles.map((f) => f.path),

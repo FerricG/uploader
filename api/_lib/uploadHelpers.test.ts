@@ -8,6 +8,7 @@ import {
   getGitHubConfig,
   mapGitHubError,
   normalizeEnvSecret,
+  parseMetadataObject,
   parseSlotIndices,
   parseStringArray,
   verifyUploadSecret,
@@ -19,10 +20,10 @@ test('normalizeEnvSecret trims whitespace and surrounding quotes', () => {
   assert.equal(normalizeEnvSecret("  'ghp_xyz'  "), 'ghp_xyz');
 });
 
-test('getGitHubConfig applies defaults and normalizes PAT', () => {
+test('getGitHubConfig defaults to FerricG/love-os-ogg and normalizes PAT', () => {
   const cfg = getGitHubConfig({ GITHUB_PAT: ' "ghp_test" ' });
   assert.equal(cfg.token, 'ghp_test');
-  assert.equal(cfg.owner, '10Unknownboy');
+  assert.equal(cfg.owner, 'FerricG');
   assert.equal(cfg.repo, 'love-os-ogg');
   assert.equal(cfg.branch, 'main');
   assert.equal(cfg.uploadSecret, null);
@@ -43,6 +44,15 @@ test('parseStringArray validates JSON arrays and rejects invalid input', () => {
   assert.throws(() => parseStringArray('{"a":1}', 'songTitles'), ApiError);
 });
 
+test('parseMetadataObject validates JSON objects and rejects arrays/invalid JSON', () => {
+  assert.equal(parseMetadataObject(undefined), null);
+  assert.deepEqual(parseMetadataObject('{"lockScreen":{"unlockWord":"forever"}}'), {
+    lockScreen: { unlockWord: 'forever' },
+  });
+  assert.throws(() => parseMetadataObject('[1,2]'), ApiError);
+  assert.throws(() => parseMetadataObject('{bad'), ApiError);
+});
+
 test('parseSlotIndices defaults sequentially and validates explicit slot arrays', () => {
   assert.deepEqual(parseSlotIndices(undefined, 3, 7, 'imageSlots'), [0, 1, 2]);
   assert.deepEqual(parseSlotIndices('[2, 5]', 2, 7, 'imageSlots'), [2, 5]);
@@ -51,14 +61,11 @@ test('parseSlotIndices defaults sequentially and validates explicit slot arrays'
   assert.throws(() => parseSlotIndices('[0]', 2, 7, 'imageSlots'), ApiError);
 });
 
-test('buildCombinedMetadata produces 6 songs and preserves existing values for blank inputs', () => {
+test('buildCombinedMetadata handles legacy partial updates across all 18 stats tiles and 6 songs', () => {
   const existing = {
-    songs: [
-      { title: 'Old Title', artist: 'Old Artist', filename: 'song1.mp3' },
-    ],
-    stats: [
-      { ...STATS_TILES[0], value: '500' },
-    ],
+    songs: [{ title: 'Old Title', artist: 'Old Artist', filename: 'song1.mp3' }],
+    stats: [{ ...STATS_TILES[0], value: '500' }],
+    lockScreen: { unlockWord: 'open' },
   };
 
   const result = buildCombinedMetadata(
@@ -75,9 +82,28 @@ test('buildCombinedMetadata produces 6 songs and preserves existing values for b
   assert.equal(result.songs[1].filename, 'song2.mp3');
 
   assert.equal(result.stats.length, STATS_TILES.length);
+  assert.equal(STATS_TILES.length, 18);
   assert.equal(result.stats[0].value, '500');
   assert.equal(result.stats[1].value, '2024-01-01');
-  assert.equal(result.stats[2].value, '');
+  assert.equal(result.lockScreen?.unlockWord, 'open');
+});
+
+test('buildCombinedMetadata merges full CMS payload (lockScreen, quiz, terminal, wrapped)', () => {
+  const result = buildCombinedMetadata(null, [], [], [], {
+    lockScreen: { unlockWord: 'always', title: 'Our OS' },
+    quiz: {
+      title: 'Couple Quiz',
+      questions: [{ question: 'First trip?', options: ['Goa', 'Manali'], correct: 1, emoji: '🏔️' }],
+    },
+    terminal: {
+      customCommands: [{ command: 'vow', description: 'Read our vow', output: ['Forever yours'] }],
+    },
+  });
+
+  assert.equal(result.lockScreen?.unlockWord, 'always');
+  assert.equal(result.quiz?.title, 'Couple Quiz');
+  assert.equal(result.quiz?.questions?.[0].correct, 1);
+  assert.equal(result.terminal?.customCommands?.[0].command, 'vow');
 });
 
 test('mapGitHubError maps 401 Bad credentials to actionable ApiError', () => {

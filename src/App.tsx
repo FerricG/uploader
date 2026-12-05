@@ -1,43 +1,32 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  DEFAULT_SITE_METADATA,
+  IMAGE_SLOTS,
+  SONG_SLOTS,
+  mergeSiteMetadataWithDefaults,
+  type SiteMetadata,
+  type SongMetadata,
+} from './types/metadata';
 import {
   SAFE_BATCH_BYTES,
   compressImageIfNeeded,
   planUploadBatches,
 } from './utils/uploadBatcher';
+import { LockAndBrandingTab } from './components/LockAndBrandingTab';
+import { MediaAndSongsTab } from './components/MediaAndSongsTab';
+import { LoveWrappedTab } from './components/LoveWrappedTab';
+import { QuizTab } from './components/QuizTab';
+import { TerminalTab } from './components/TerminalTab';
 
-const IMAGE_SLOTS = [
-  { name: 'collage.jpg', label: 'Collage Cover' },
-  { name: 'memory1.jpg', label: 'Memory 1' },
-  { name: 'memory2.jpg', label: 'Memory 2' },
-  { name: 'memory3.jpg', label: 'Memory 3' },
-  { name: 'memory4.jpg', label: 'Memory 4' },
-  { name: 'memory5.jpg', label: 'Memory 5' },
-  { name: 'memory6.jpg', label: 'Memory 6' },
-] as const;
+type TabKey = 'lock' | 'media' | 'wrapped' | 'quiz' | 'terminal';
 
-const SONG_SLOTS = [
-  { name: 'song1.mp3', label: 'Song 1' },
-  { name: 'song2.mp3', label: 'Song 2' },
-  { name: 'song3.mp3', label: 'Song 3' },
-  { name: 'song4.mp3', label: 'Song 4' },
-  { name: 'song5.mp3', label: 'Song 5' },
-  { name: 'song6.mp3', label: 'Song 6' },
-] as const;
-
-const STATS_TILE_META = [
-  { title: 'Days Together', type: 'counter', icon: '📅' },
-  { title: 'Relationship Started', type: 'date', icon: '🌟' },
-  { title: 'First Date', type: 'date', icon: '🎄' },
-  { title: 'First Kiss', type: 'location', icon: '💋' },
-  { title: 'First Hug', type: 'location', icon: '🤗' },
-  { title: 'Best Day', type: 'date', icon: '🎉' },
-  { title: 'Most Used Word', type: 'text', icon: '💬' },
-  { title: 'Total Messages', type: 'progress', icon: '📱' },
-  { title: 'Her Words', type: 'progress', icon: '👩‍💋‍👨' },
-  { title: 'His Words', type: 'progress', icon: '👨‍💋‍👩' },
-  { title: 'Reels Shared', type: 'progress', icon: '🎬' },
-  { title: 'Love Count', type: 'progress', icon: '❤️' },
-] as const;
+const TABS: { key: TabKey; label: string }[] = [
+  { key: 'lock', label: '🔐 Open Word & Branding' },
+  { key: 'media', label: '🖼️ Images & Songs' },
+  { key: 'wrapped', label: '📊 Love Wrapped & Tiles' },
+  { key: 'quiz', label: '🧠 Love Quiz' },
+  { key: 'terminal', label: '💻 Terminal of Love' },
+];
 
 interface ServerStatus {
   ok: boolean;
@@ -48,6 +37,7 @@ interface ServerStatus {
     repo: string;
     branch: string;
   };
+  metadata?: Partial<SiteMetadata> | null;
 }
 
 interface UploadResult {
@@ -65,34 +55,77 @@ function formatBytes(bytes: number): string {
 }
 
 export default function Uploader() {
+  const [activeTab, setActiveTab] = useState<TabKey>('lock');
+  const [metadata, setMetadata] = useState<SiteMetadata>(() =>
+    mergeSiteMetadataWithDefaults(null),
+  );
   const [imageSlots, setImageSlots] = useState<(File | null)[]>(
     () => Array(IMAGE_SLOTS.length).fill(null),
   );
   const [songSlots, setSongSlots] = useState<(File | null)[]>(
     () => Array(SONG_SLOTS.length).fill(null),
   );
-  const [songTitles, setSongTitles] = useState<string[]>(() => Array(SONG_SLOTS.length).fill(''));
-  const [songArtists, setSongArtists] = useState<string[]>(() => Array(SONG_SLOTS.length).fill(''));
-  const [statsValues, setStatsValues] = useState<string[]>(
-    () => Array(STATS_TILE_META.length).fill(''),
-  );
-  const [uploadSecret, setUploadSecret] = useState('');
 
+  const [uploadSecret, setUploadSecret] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [loadingRemote, setLoadingRemote] = useState(false);
   const [uploadProgress, setUploadProgress] = useState('');
   const [result, setResult] = useState<UploadResult | null>(null);
   const [serverStatus, setServerStatus] = useState<ServerStatus | null>(null);
   const [apiReachable, setApiReachable] = useState<boolean | null>(null);
+  const [remoteLoaded, setRemoteLoaded] = useState(false);
+
+  const loadFromGitHub = useCallback(
+    async (secretOverride?: string) => {
+      setLoadingRemote(true);
+      try {
+        const headers: Record<string, string> = {};
+        const secret = (secretOverride ?? uploadSecret).trim();
+        if (secret) headers['x-upload-secret'] = secret;
+
+        const res = await fetch('/api/upload?includeMetadata=1', { headers });
+        const raw = await res.text();
+        const data = raw ? (JSON.parse(raw) as ServerStatus & { error?: string }) : null;
+
+        if (!res.ok) {
+          setResult({
+            type: 'error',
+            message: data?.error || `Failed to load site data (HTTP ${res.status})`,
+          });
+          return;
+        }
+
+        if (data) {
+          setServerStatus(data);
+          setApiReachable(true);
+          if (data.metadata) {
+            setMetadata(mergeSiteMetadataWithDefaults(data.metadata));
+            setRemoteLoaded(true);
+          }
+        }
+      } catch (err) {
+        setResult({
+          type: 'error',
+          message: err instanceof Error ? err.message : String(err),
+        });
+      } finally {
+        setLoadingRemote(false);
+      }
+    },
+    [uploadSecret],
+  );
 
   useEffect(() => {
     let active = true;
     fetch('/api/upload')
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const data = (await res.json()) as ServerStatus;
-        if (active) {
-          setServerStatus(data);
-          setApiReachable(true);
+        const status = (await res.json()) as ServerStatus;
+        if (!active) return;
+        setServerStatus(status);
+        setApiReachable(true);
+        if (status.githubConfigured && !status.requiresSecret) {
+          await loadFromGitHub('');
         }
       })
       .catch(() => {
@@ -101,7 +134,7 @@ export default function Uploader() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [loadFromGitHub]);
 
   const imagePreviews = useMemo(
     () => imageSlots.map((file) => (file ? URL.createObjectURL(file) : null)),
@@ -121,17 +154,6 @@ export default function Uploader() {
     const songBytes = songSlots.reduce((sum, f) => sum + (f ? f.size : 0), 0);
     return imgBytes + songBytes;
   }, [imageSlots, songSlots]);
-
-  const selectedImagesCount = imageSlots.filter(Boolean).length;
-  const selectedSongsCount = songSlots.filter(Boolean).length;
-  const hasMetadataChanges =
-    songTitles.some((v) => v.trim().length > 0) ||
-    songArtists.some((v) => v.trim().length > 0) ||
-    statsValues.some((v) => v.trim().length > 0);
-
-  const canSubmit =
-    !uploading &&
-    (selectedImagesCount > 0 || selectedSongsCount > 0 || hasMetadataChanges);
 
   const handleSingleImageChange = (index: number, file: File | null) => {
     setImageSlots((prev) => {
@@ -161,33 +183,22 @@ export default function Uploader() {
     });
   };
 
-  const handleTitleChange = (index: number, value: string) => {
-    setSongTitles((prev) => {
-      const next = [...prev];
-      next[index] = value;
-      return next;
+  const handleSongMetaChange = (index: number, patch: Partial<SongMetadata>) => {
+    setMetadata((prev) => {
+      const nextSongs = [...prev.songs];
+      nextSongs[index] = { ...nextSongs[index], ...patch };
+      return { ...prev, songs: nextSongs };
     });
   };
 
-  const handleArtistChange = (index: number, value: string) => {
-    setSongArtists((prev) => {
-      const next = [...prev];
-      next[index] = value;
-      return next;
-    });
-  };
-
-  const handleStatValueChange = (index: number, value: string) => {
-    setStatsValues((prev) => {
-      const next = [...prev];
-      next[index] = value;
-      return next;
-    });
+  const handleResetDefaults = () => {
+    setMetadata(mergeSiteMetadataWithDefaults(DEFAULT_SITE_METADATA));
+    setResult(null);
   };
 
   const handleUpload = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canSubmit) return;
+    if (uploading) return;
 
     setUploading(true);
     setResult(null);
@@ -203,7 +214,7 @@ export default function Uploader() {
         imageSlots.map((file) => (file ? compressImageIfNeeded(file) : Promise.resolve(null))),
       );
 
-      const batches = planUploadBatches(optimizedImages, songSlots, hasMetadataChanges);
+      const batches = planUploadBatches(optimizedImages, songSlots, true);
       const committedFiles: string[] = [];
       let lastCommitUrl: string | undefined;
 
@@ -212,7 +223,7 @@ export default function Uploader() {
         setUploadProgress(
           batches.length > 1
             ? `Uploading batch ${i + 1} of ${batches.length}...`
-            : 'Uploading to GitHub...',
+            : 'Committing changes to GitHub...',
         );
 
         const formData = new FormData();
@@ -222,13 +233,7 @@ export default function Uploader() {
         formData.append('songSlots', JSON.stringify(batch.songs.map((item) => item.slot)));
 
         if (batch.includeMetadata) {
-          formData.append('songTitles', JSON.stringify(songTitles));
-          formData.append('songArtists', JSON.stringify(songArtists));
-          formData.append('statsValues', JSON.stringify(statsValues));
-        } else {
-          formData.append('songTitles', '[]');
-          formData.append('songArtists', '[]');
-          formData.append('statsValues', '[]');
+          formData.append('metadata', JSON.stringify(metadata));
         }
 
         const res = await fetch('/api/upload', {
@@ -268,15 +273,13 @@ export default function Uploader() {
         message:
           batches.length > 1
             ? `Uploaded in ${batches.length} batches to GitHub successfully.`
-            : 'Files and metadata uploaded to GitHub successfully.',
+            : 'Site content and media committed to GitHub successfully.',
         commitUrl: lastCommitUrl,
         filesCommitted: Array.from(new Set(committedFiles)),
       });
       setImageSlots(Array(IMAGE_SLOTS.length).fill(null));
       setSongSlots(Array(SONG_SLOTS.length).fill(null));
-      setSongTitles(Array(SONG_SLOTS.length).fill(''));
-      setSongArtists(Array(SONG_SLOTS.length).fill(''));
-      setStatsValues(Array(STATS_TILE_META.length).fill(''));
+      setRemoteLoaded(true);
     } catch (err) {
       setResult({
         type: 'error',
@@ -289,27 +292,46 @@ export default function Uploader() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 py-10 px-4">
-      <div className="max-w-4xl mx-auto space-y-6">
-        <header className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 border-b border-slate-800 pb-5">
+    <div className="min-h-screen bg-slate-950 text-slate-100 py-8 px-4">
+      <div className="max-w-5xl mx-auto space-y-6">
+        <header className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 border-b border-slate-800 pb-5">
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-white">
-              Love OS Content Uploader
+              Love OS — Full Site CMS &amp; Uploader
             </h1>
             <p className="text-sm text-slate-400 mt-1">
-              Upload images, audio tracks, and metadata directly to GitHub in a single atomic commit.
+              Edit the open word, images, songs, Love Wrapped tiles, Love Quiz, and Terminal of Love commands directly in GitHub.
             </p>
           </div>
-          {serverStatus && (
-            <div className="text-xs px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 self-start sm:self-auto">
-              Target: <span className="font-mono text-sky-400">{serverStatus.target.owner}/{serverStatus.target.repo}@{serverStatus.target.branch}</span>
-            </div>
-          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            {serverStatus && (
+              <span className="text-xs px-3 py-1.5 rounded-full bg-slate-900 border border-slate-800 text-slate-300 font-mono">
+                {serverStatus.target.owner}/{serverStatus.target.repo}@{serverStatus.target.branch}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={() => loadFromGitHub()}
+              disabled={loadingRemote || uploading || !serverStatus?.githubConfigured}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-xs font-medium text-slate-200 transition cursor-pointer"
+            >
+              {loadingRemote ? 'Loading...' : remoteLoaded ? '↻ Sync from GitHub' : 'Load Live Data'}
+            </button>
+            <button
+              type="button"
+              onClick={handleResetDefaults}
+              disabled={uploading}
+              className="px-3 py-1.5 rounded-lg border border-slate-800 hover:border-slate-700 text-xs text-slate-400 hover:text-slate-200 transition cursor-pointer"
+            >
+              Reset Defaults
+            </button>
+          </div>
         </header>
 
         {apiReachable === false && (
           <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-4 text-sm text-amber-200">
-            <strong>API endpoint unreachable:</strong> Could not reach <code>/api/upload</code>. If running locally, start the app with <code>vercel dev</code> instead of <code>npm run dev</code>.
+            <strong>API endpoint unreachable:</strong> Could not reach <code>/api/upload</code>. If running locally, start with <code>vercel dev</code> instead of <code>npm run dev</code>.
           </div>
         )}
 
@@ -319,186 +341,77 @@ export default function Uploader() {
           </div>
         )}
 
-        <form onSubmit={handleUpload} className="space-y-8">
-          {/* Images Section */}
-          <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-              <div>
-                <h2 className="text-lg font-semibold text-white">Images ({selectedImagesCount}/{IMAGE_SLOTS.length})</h2>
-                <p className="text-xs text-slate-400">
-                  Assign files to specific slots or bulk-select up to {IMAGE_SLOTS.length} images.
-                </p>
-              </div>
-              <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 cursor-pointer transition">
-                <span>Bulk Select Images</span>
-                <input
-                  type="file"
-                  multiple
-                  accept="image/*"
-                  className="hidden"
-                  disabled={uploading}
-                  onChange={(e) => handleBulkImagesChange(e.target.files)}
-                />
-              </label>
-            </div>
+        {/* Navigation Tabs */}
+        <nav className="flex flex-wrap gap-2 border-b border-slate-800 pb-3">
+          {TABS.map((tab) => (
+            <button
+              key={tab.key}
+              type="button"
+              onClick={() => setActiveTab(tab.key)}
+              className={`px-3.5 py-2 rounded-lg text-xs sm:text-sm font-medium transition cursor-pointer ${
+                activeTab === tab.key
+                  ? 'bg-sky-600 text-white shadow'
+                  : 'bg-slate-900 border border-slate-800 text-slate-300 hover:bg-slate-800'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </nav>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {IMAGE_SLOTS.map((slot, idx) => {
-                const file = imageSlots[idx];
-                const preview = imagePreviews[idx];
-                return (
-                  <div
-                    key={slot.name}
-                    className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 flex flex-col gap-2"
-                  >
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-slate-200">{slot.label}</span>
-                      <span className="font-mono text-slate-500">{slot.name}</span>
-                    </div>
+        <form onSubmit={handleUpload} className="space-y-6">
+          {activeTab === 'lock' && (
+            <LockAndBrandingTab
+              lockScreen={metadata.lockScreen}
+              desktop={metadata.desktop}
+              disabled={uploading}
+              onLockScreenChange={(lockScreen) => setMetadata((prev) => ({ ...prev, lockScreen }))}
+              onDesktopChange={(desktop) => setMetadata((prev) => ({ ...prev, desktop }))}
+            />
+          )}
 
-                    {preview ? (
-                      <div className="relative h-28 rounded-md overflow-hidden bg-slate-900 border border-slate-800">
-                        <img
-                          src={preview}
-                          alt={slot.label}
-                          className="w-full h-full object-cover"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => handleSingleImageChange(idx, null)}
-                          disabled={uploading}
-                          className="absolute top-1.5 right-1.5 rounded bg-slate-950/80 px-2 py-0.5 text-xs text-rose-300 hover:bg-rose-950 transition"
-                        >
-                          Remove
-                        </button>
-                      </div>
-                    ) : (
-                      <label className="h-28 rounded-md border border-dashed border-slate-700 hover:border-sky-500/60 flex flex-col items-center justify-center text-xs text-slate-400 cursor-pointer transition">
-                        <span>Click to choose image</span>
-                        <input
-                          type="file"
-                          accept="image/*"
-                          className="hidden"
-                          disabled={uploading}
-                          onChange={(e) => handleSingleImageChange(idx, e.target.files?.[0] ?? null)}
-                        />
-                      </label>
-                    )}
+          {activeTab === 'media' && (
+            <MediaAndSongsTab
+              imageSlots={imageSlots}
+              imagePreviews={imagePreviews}
+              songSlots={songSlots}
+              songs={metadata.songs}
+              loveWrapped={metadata.loveWrapped}
+              disabled={uploading}
+              onSingleImageChange={handleSingleImageChange}
+              onBulkImagesChange={handleBulkImagesChange}
+              onSingleSongChange={handleSingleSongChange}
+              onSongMetaChange={handleSongMetaChange}
+              onLoveWrappedChange={(loveWrapped) => setMetadata((prev) => ({ ...prev, loveWrapped }))}
+              formatBytes={formatBytes}
+            />
+          )}
 
-                    {file && (
-                      <div className="text-[11px] text-slate-400 truncate">
-                        {file.name} ({formatBytes(file.size)})
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </section>
+          {activeTab === 'wrapped' && (
+            <LoveWrappedTab
+              loveWrapped={metadata.loveWrapped}
+              stats={metadata.stats}
+              disabled={uploading}
+              onLoveWrappedChange={(loveWrapped) => setMetadata((prev) => ({ ...prev, loveWrapped }))}
+              onStatsChange={(stats) => setMetadata((prev) => ({ ...prev, stats }))}
+            />
+          )}
 
-          {/* Songs Section */}
-          <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
-            <div>
-              <h2 className="text-lg font-semibold text-white">Songs &amp; Track Details ({selectedSongsCount}/{SONG_SLOTS.length})</h2>
-              <p className="text-xs text-slate-400">
-                Leave title or artist blank to preserve existing values in <code>metadata.json</code>.
-              </p>
-            </div>
+          {activeTab === 'quiz' && (
+            <QuizTab
+              quiz={metadata.quiz}
+              disabled={uploading}
+              onChange={(quiz) => setMetadata((prev) => ({ ...prev, quiz }))}
+            />
+          )}
 
-            <div className="space-y-3">
-              {SONG_SLOTS.map((slot, idx) => {
-                const file = songSlots[idx];
-                return (
-                  <div
-                    key={slot.name}
-                    className="rounded-lg border border-slate-800 bg-slate-950/70 p-3 grid grid-cols-1 md:grid-cols-12 gap-3 items-center"
-                  >
-                    <div className="md:col-span-4 flex flex-col gap-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-medium text-slate-200">{slot.label}</span>
-                        <span className="font-mono text-slate-500">{slot.name}</span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <label className="flex-1 truncate rounded border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs text-slate-300 hover:border-sky-500/60 cursor-pointer transition">
-                          {file ? `${file.name} (${formatBytes(file.size)})` : 'Choose audio file...'}
-                          <input
-                            type="file"
-                            accept="audio/*"
-                            className="hidden"
-                            disabled={uploading}
-                            onChange={(e) => handleSingleSongChange(idx, e.target.files?.[0] ?? null)}
-                          />
-                        </label>
-                        {file && (
-                          <button
-                            type="button"
-                            onClick={() => handleSingleSongChange(idx, null)}
-                            disabled={uploading}
-                            className="text-xs text-rose-400 hover:text-rose-300 px-1.5 py-1"
-                          >
-                            Clear
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="md:col-span-4">
-                      <input
-                        className="w-full rounded-md border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-                        type="text"
-                        placeholder={`Song ${idx + 1} Title`}
-                        value={songTitles[idx]}
-                        onChange={(e) => handleTitleChange(idx, e.target.value)}
-                        disabled={uploading}
-                      />
-                    </div>
-
-                    <div className="md:col-span-4">
-                      <input
-                        className="w-full rounded-md border border-slate-800 bg-slate-900 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-                        type="text"
-                        placeholder={`Song ${idx + 1} Artist`}
-                        value={songArtists[idx]}
-                        onChange={(e) => handleArtistChange(idx, e.target.value)}
-                        disabled={uploading}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-
-          {/* Stats Section */}
-          <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
-            <div>
-              <h2 className="text-lg font-semibold text-white">Stats Tiles Values</h2>
-              <p className="text-xs text-slate-400">
-                Only filled fields will update; blank fields keep their current values.
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {STATS_TILE_META.map(({ title, type, icon }, idx) => (
-                <div key={title} className="space-y-1">
-                  <label className="flex items-center justify-between text-xs font-medium text-slate-300">
-                    <span>
-                      {icon} {title}
-                    </span>
-                    <span className="font-mono text-[11px] text-slate-500">{type}</span>
-                  </label>
-                  <input
-                    className="w-full rounded-md border border-slate-800 bg-slate-950/80 px-3 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-sky-500 focus:outline-none"
-                    type="text"
-                    placeholder={`Enter ${type} value`}
-                    value={statsValues[idx]}
-                    onChange={(e) => handleStatValueChange(idx, e.target.value)}
-                    disabled={uploading}
-                  />
-                </div>
-              ))}
-            </div>
-          </section>
+          {activeTab === 'terminal' && (
+            <TerminalTab
+              terminal={metadata.terminal}
+              disabled={uploading}
+              onChange={(terminal) => setMetadata((prev) => ({ ...prev, terminal }))}
+            />
+          )}
 
           {/* Auth + Submit Bar */}
           <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
@@ -520,10 +433,8 @@ export default function Uploader() {
 
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div className="text-xs text-slate-400">
-                Total file payload:{' '}
-                <span className="text-slate-200 font-medium">
-                  {formatBytes(totalBytes)}
-                </span>
+                Selected media payload:{' '}
+                <span className="text-slate-200 font-medium">{formatBytes(totalBytes)}</span>
                 {totalBytes > SAFE_BATCH_BYTES && (
                   <span className="text-sky-400 ml-1">
                     (auto-batched under {formatBytes(SAFE_BATCH_BYTES)} per request for Vercel)
@@ -533,10 +444,10 @@ export default function Uploader() {
 
               <button
                 type="submit"
-                disabled={!canSubmit}
+                disabled={uploading}
                 className="px-6 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:bg-slate-800 disabled:text-slate-500 text-sm font-semibold text-white transition cursor-pointer disabled:cursor-not-allowed"
               >
-                {uploading ? (uploadProgress || 'Uploading to GitHub...') : 'Upload & Commit'}
+                {uploading ? (uploadProgress || 'Committing...') : 'Publish Changes to GitHub'}
               </button>
             </div>
           </section>

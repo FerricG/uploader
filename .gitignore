@@ -20,6 +20,9 @@ dist-ssr
 # Vercel
 .vercel
 
+# Nested companion repo clone
+love-os-ogg/
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

@@ -40,6 +40,12 @@ export const STATS_TILES: readonly StatTileDefinition[] = [
   { title: 'His Words', subtitle: 'quality over quantity 😎', icon: '👨‍💋‍👩', type: 'progress', max: 40000 },
   { title: 'Reels Shared', subtitle: 'sharing laughs daily', icon: '🎬', type: 'progress', max: 20000 },
   { title: 'Love Count', subtitle: 'never enough I love yous', icon: '❤️', type: 'progress', max: 15000 },
+  { title: 'I Love You Count', subtitle: 'the perfect number 😏', icon: '💘', type: 'counter' },
+  { title: 'Busiest Day', subtitle: 'starting weeks with love', icon: '📆', type: 'text' },
+  { title: 'Longest Call', subtitle: "time flies when you're happy", icon: '📞', type: 'counter' },
+  { title: 'Total Calls', subtitle: 'hearing your voice daily', icon: '☎️', type: 'progress', max: 500 },
+  { title: 'Emojis Sent', subtitle: 'expressing love in pixels', icon: '😍', type: 'progress', max: 5000 },
+  { title: 'Top Song', subtitle: 'our repeat anthem', icon: '🎵', type: 'text' },
 ] as const;
 
 export const METADATA_PATH = 'public/files/database/metadata.json';
@@ -48,15 +54,54 @@ export interface SongMetadata {
   title: string;
   artist: string;
   filename: string;
+  spotifyUrl?: string;
 }
 
 export interface StatMetadata extends StatTileDefinition {
   value: string;
 }
 
+export interface QuizQuestion {
+  question: string;
+  options: string[];
+  correct: number;
+  emoji: string;
+}
+
+export interface TerminalCustomCommand {
+  command: string;
+  description: string;
+  output: string[];
+}
+
 export interface CombinedMetadata {
+  lockScreen?: {
+    title?: string;
+    subtitle?: string;
+    promptText?: string;
+    unlockWord?: string;
+    footerText?: string;
+  };
+  desktop?: {
+    brandName?: string;
+    wrappedAppName?: string;
+    quizAppName?: string;
+    terminalAppName?: string;
+  };
+  loveWrapped?: Record<string, string | number>;
   songs: SongMetadata[];
   stats: StatMetadata[];
+  quiz?: {
+    title?: string;
+    questions?: QuizQuestion[];
+  };
+  terminal?: {
+    title?: string;
+    welcomeLines?: string[];
+    statsLines?: Record<string, string>;
+    lists?: Record<string, string[]>;
+    customCommands?: TerminalCustomCommand[];
+  };
 }
 
 export interface GitHubConfig {
@@ -79,10 +124,6 @@ export class ApiError extends Error {
   }
 }
 
-/**
- * Normalizes a GitHub PAT from environment variables by trimming whitespace
- * and stripping accidental surrounding quotes.
- */
 export function normalizeEnvSecret(raw: string | undefined): string {
   if (!raw) return '';
   let value = raw.trim();
@@ -97,7 +138,7 @@ export function normalizeEnvSecret(raw: string | undefined): string {
 
 export function getGitHubConfig(env: NodeJS.ProcessEnv = process.env): GitHubConfig {
   const token = normalizeEnvSecret(env.GITHUB_PAT);
-  const owner = normalizeEnvSecret(env.GITHUB_OWNER) || '10Unknownboy';
+  const owner = normalizeEnvSecret(env.GITHUB_OWNER) || 'FerricG';
   const repo = normalizeEnvSecret(env.GITHUB_REPO) || 'love-os-ogg';
   const branch = normalizeEnvSecret(env.GITHUB_BRANCH) || 'main';
   const uploadSecret = normalizeEnvSecret(env.UPLOAD_SECRET) || null;
@@ -105,9 +146,6 @@ export function getGitHubConfig(env: NodeJS.ProcessEnv = process.env): GitHubCon
   return { token, owner, repo, branch, uploadSecret };
 }
 
-/**
- * Constant-time secret verification for optional UPLOAD_SECRET protection.
- */
 export function verifyUploadSecret(
   expectedSecret: string | null,
   providedHeader: string | string[] | undefined,
@@ -129,9 +167,6 @@ export function verifyUploadSecret(
   return crypto.timingSafeEqual(expectedHash, candidateHash);
 }
 
-/**
- * Parses a JSON-encoded string array from multipart form fields.
- */
 export function parseStringArray(raw: unknown, fieldName: string): string[] {
   if (raw === undefined || raw === null || raw === '') {
     return [];
@@ -154,10 +189,28 @@ export function parseStringArray(raw: unknown, fieldName: string): string[] {
   return parsed.map((item) => (typeof item === 'string' ? item.trim() : String(item ?? '').trim()));
 }
 
-/**
- * Parses optional slot index arrays (e.g. [0, 3]) so callers can update specific
- * file slots without re-uploading earlier slots.
- */
+export function parseMetadataObject(raw: unknown): Partial<CombinedMetadata> | null {
+  if (raw === undefined || raw === null || raw === '') {
+    return null;
+  }
+  if (typeof raw !== 'string') {
+    throw new ApiError(400, 'INVALID_PAYLOAD', 'Field "metadata" must be a JSON string.');
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ApiError(400, 'INVALID_JSON', 'Field "metadata" contains invalid JSON.');
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ApiError(400, 'INVALID_PAYLOAD', 'Field "metadata" must be a JSON object.');
+  }
+
+  return parsed as Partial<CombinedMetadata>;
+}
+
 export function parseSlotIndices(
   raw: unknown,
   fileCount: number,
@@ -204,44 +257,124 @@ export function parseSlotIndices(
 }
 
 /**
- * Merges incoming song/stat updates with existing metadata.json so blank inputs
- * preserve existing values rather than overwriting them with placeholders.
+ * Merges incoming structured metadata (or legacy song/stat arrays) with existing
+ * metadata.json on GitHub so batched uploads and partial edits never wipe data.
  */
 export function buildCombinedMetadata(
   existing: Partial<CombinedMetadata> | null,
   songTitles: string[],
   songArtists: string[],
   statsValues: string[],
+  incomingFull?: Partial<CombinedMetadata> | null,
 ): CombinedMetadata {
   const existingSongs = Array.isArray(existing?.songs) ? existing.songs : [];
   const existingStats = Array.isArray(existing?.stats) ? existing.stats : [];
 
+  const incomingSongs = Array.isArray(incomingFull?.songs) ? incomingFull.songs : null;
   const songs: SongMetadata[] = EXPECTED_SONG_NAMES.map((filename, idx) => {
     const prev = existingSongs[idx];
-    const nextTitle = songTitles[idx]?.trim();
-    const nextArtist = songArtists[idx]?.trim();
+    const inc = incomingSongs?.[idx];
+    const legacyTitle = songTitles[idx]?.trim();
+    const legacyArtist = songArtists[idx]?.trim();
+
     return {
-      title: nextTitle || prev?.title || '',
-      artist: nextArtist || prev?.artist || '',
-      filename,
+      title: inc !== undefined ? String(inc.title ?? '').trim() : (legacyTitle || prev?.title || ''),
+      artist: inc !== undefined ? String(inc.artist ?? '').trim() : (legacyArtist || prev?.artist || ''),
+      filename: inc?.filename?.trim() || prev?.filename || filename,
+      ...(inc?.spotifyUrl !== undefined
+        ? inc.spotifyUrl.trim() ? { spotifyUrl: inc.spotifyUrl.trim() } : {}
+        : prev?.spotifyUrl ? { spotifyUrl: prev.spotifyUrl } : {}),
     };
   });
 
-  const stats: StatMetadata[] = STATS_TILES.map((tile, idx) => {
-    const prev = existingStats[idx];
-    const nextValue = statsValues[idx]?.trim();
-    return {
-      ...tile,
-      value: nextValue || prev?.value || '',
-    };
-  });
+  let stats: StatMetadata[];
+  if (Array.isArray(incomingFull?.stats) && incomingFull.stats.length > 0) {
+    stats = incomingFull.stats.map((tile) => ({
+      title: String(tile.title ?? '').trim() || 'Stat',
+      subtitle: String(tile.subtitle ?? '').trim(),
+      icon: String(tile.icon ?? '✨').trim() || '✨',
+      type: tile.type ?? 'text',
+      value: String(tile.value ?? '').trim(),
+      ...(tile.type === 'progress' && typeof tile.max === 'number' ? { max: tile.max } : {}),
+    }));
+  } else {
+    stats = STATS_TILES.map((tile, idx) => {
+      const prev = existingStats[idx];
+      const nextValue = statsValues[idx]?.trim();
+      return {
+        ...tile,
+        value: nextValue || prev?.value || '',
+      };
+    });
+  }
 
-  return { songs, stats };
+  const result: CombinedMetadata = { songs, stats };
+
+  if (existing?.lockScreen || incomingFull?.lockScreen) {
+    result.lockScreen = {
+      ...(existing?.lockScreen ?? {}),
+      ...(incomingFull?.lockScreen ?? {}),
+    };
+  }
+
+  if (existing?.desktop || incomingFull?.desktop) {
+    result.desktop = {
+      ...(existing?.desktop ?? {}),
+      ...(incomingFull?.desktop ?? {}),
+    };
+  }
+
+  if (existing?.loveWrapped || incomingFull?.loveWrapped) {
+    result.loveWrapped = {
+      ...(existing?.loveWrapped ?? {}),
+      ...(incomingFull?.loveWrapped ?? {}),
+    };
+  }
+
+  if (existing?.quiz || incomingFull?.quiz) {
+    const questions = incomingFull?.quiz?.questions ?? existing?.quiz?.questions;
+    result.quiz = {
+      title: incomingFull?.quiz?.title ?? existing?.quiz?.title ?? 'Love Quiz',
+      ...(Array.isArray(questions)
+        ? {
+            questions: questions.map((q) => {
+              const options = Array.isArray(q.options) ? q.options.map((o) => String(o)) : [];
+              const safeCorrect =
+                typeof q.correct === 'number' && q.correct >= 0 && q.correct < options.length
+                  ? q.correct
+                  : 0;
+              return {
+                question: String(q.question ?? ''),
+                options,
+                correct: safeCorrect,
+                emoji: String(q.emoji ?? '💕') || '💕',
+              };
+            }),
+          }
+        : {}),
+    };
+  }
+
+  if (existing?.terminal || incomingFull?.terminal) {
+    result.terminal = {
+      title: incomingFull?.terminal?.title ?? existing?.terminal?.title,
+      welcomeLines: incomingFull?.terminal?.welcomeLines ?? existing?.terminal?.welcomeLines,
+      statsLines: {
+        ...(existing?.terminal?.statsLines ?? {}),
+        ...(incomingFull?.terminal?.statsLines ?? {}),
+      },
+      lists: {
+        ...(existing?.terminal?.lists ?? {}),
+        ...(incomingFull?.terminal?.lists ?? {}),
+      },
+      customCommands:
+        incomingFull?.terminal?.customCommands ?? existing?.terminal?.customCommands ?? [],
+    };
+  }
+
+  return result;
 }
 
-/**
- * Translates Octokit / GitHub REST API errors into actionable, user-safe ApiErrors.
- */
 export function mapGitHubError(error: unknown): ApiError {
   if (error instanceof ApiError) return error;
 

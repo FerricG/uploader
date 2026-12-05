@@ -1,6 +1,6 @@
 # Uploader Site
 
-A specialized content management interface built to update media assets and structured metadata directly to a remote GitHub repository (`10Unknownboy/love-os-ogg` by default) in a single atomic commit.
+A specialized content management interface built to update media assets and all site content directly to a remote GitHub repository (`FerricG/love-os-ogg` by default) in atomic commits.
 
 ## Key Features
 
