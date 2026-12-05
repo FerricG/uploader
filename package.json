@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "eslint .",
     "preview": "vite preview",
-    "test": "node --test api/_lib/uploadHelpers.test.ts"
+    "test": "node --test api/_lib/uploadHelpers.test.ts src/utils/uploadBatcher.test.ts"
   },
   "dependencies": {
     "dotenv": "^17.2.3",

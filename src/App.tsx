@@ -1,4 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import {
+  SAFE_BATCH_BYTES,
+  compressImageIfNeeded,
+  planUploadBatches,
+} from './utils/uploadBatcher';
 
 const IMAGE_SLOTS = [
   { name: 'collage.jpg', label: 'Collage Cover' },
@@ -74,6 +79,7 @@ export default function Uploader() {
   const [uploadSecret, setUploadSecret] = useState('');
 
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState('');
   const [result, setResult] = useState<UploadResult | null>(null);
   const [serverStatus, setServerStatus] = useState<ServerStatus | null>(null);
   const [apiReachable, setApiReachable] = useState<boolean | null>(null);
@@ -185,29 +191,7 @@ export default function Uploader() {
 
     setUploading(true);
     setResult(null);
-
-    const formData = new FormData();
-    const activeImageIndices: number[] = [];
-    imageSlots.forEach((file, idx) => {
-      if (file) {
-        formData.append('images', file);
-        activeImageIndices.push(idx);
-      }
-    });
-
-    const activeSongIndices: number[] = [];
-    songSlots.forEach((file, idx) => {
-      if (file) {
-        formData.append('songs', file);
-        activeSongIndices.push(idx);
-      }
-    });
-
-    formData.append('imageSlots', JSON.stringify(activeImageIndices));
-    formData.append('songSlots', JSON.stringify(activeSongIndices));
-    formData.append('songTitles', JSON.stringify(songTitles));
-    formData.append('songArtists', JSON.stringify(songArtists));
-    formData.append('statsValues', JSON.stringify(statsValues));
+    setUploadProgress('Preparing files...');
 
     const headers: Record<string, string> = {};
     if (uploadSecret.trim()) {
@@ -215,41 +199,84 @@ export default function Uploader() {
     }
 
     try {
-      const res = await fetch('/api/upload', {
-        method: 'POST',
-        headers,
-        body: formData,
+      const optimizedImages = await Promise.all(
+        imageSlots.map((file) => (file ? compressImageIfNeeded(file) : Promise.resolve(null))),
+      );
+
+      const batches = planUploadBatches(optimizedImages, songSlots, hasMetadataChanges);
+      const committedFiles: string[] = [];
+      let lastCommitUrl: string | undefined;
+
+      for (let i = 0; i < batches.length; i++) {
+        const batch = batches[i];
+        setUploadProgress(
+          batches.length > 1
+            ? `Uploading batch ${i + 1} of ${batches.length}...`
+            : 'Uploading to GitHub...',
+        );
+
+        const formData = new FormData();
+        batch.images.forEach(({ file }) => formData.append('images', file));
+        batch.songs.forEach(({ file }) => formData.append('songs', file));
+        formData.append('imageSlots', JSON.stringify(batch.images.map((item) => item.slot)));
+        formData.append('songSlots', JSON.stringify(batch.songs.map((item) => item.slot)));
+
+        if (batch.includeMetadata) {
+          formData.append('songTitles', JSON.stringify(songTitles));
+          formData.append('songArtists', JSON.stringify(songArtists));
+          formData.append('statsValues', JSON.stringify(statsValues));
+        } else {
+          formData.append('songTitles', '[]');
+          formData.append('songArtists', '[]');
+          formData.append('statsValues', '[]');
+        }
+
+        const res = await fetch('/api/upload', {
+          method: 'POST',
+          headers,
+          body: formData,
+        });
+
+        const rawText = await res.text();
+        let parsed: Record<string, unknown> = {};
+        try {
+          parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
+        } catch {
+          parsed = { error: rawText || `Server returned HTTP ${res.status}` };
+        }
+
+        if (!res.ok) {
+          const batchPrefix = batches.length > 1 ? `Batch ${i + 1}/${batches.length} failed: ` : '';
+          setResult({
+            type: 'error',
+            message: `${batchPrefix}${String(parsed.error ?? `Upload failed (HTTP ${res.status})`)}`,
+            code: typeof parsed.code === 'string' ? parsed.code : undefined,
+          });
+          return;
+        }
+
+        if (typeof parsed.commitUrl === 'string') {
+          lastCommitUrl = parsed.commitUrl;
+        }
+        if (Array.isArray(parsed.filesCommitted)) {
+          committedFiles.push(...(parsed.filesCommitted as string[]));
+        }
+      }
+
+      setResult({
+        type: 'success',
+        message:
+          batches.length > 1
+            ? `Uploaded in ${batches.length} batches to GitHub successfully.`
+            : 'Files and metadata uploaded to GitHub successfully.',
+        commitUrl: lastCommitUrl,
+        filesCommitted: Array.from(new Set(committedFiles)),
       });
-
-      const rawText = await res.text();
-      let parsed: Record<string, unknown> = {};
-      try {
-        parsed = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : {};
-      } catch {
-        parsed = { error: rawText || `Server returned HTTP ${res.status}` };
-      }
-
-      if (res.ok) {
-        setResult({
-          type: 'success',
-          message: String(parsed.message ?? 'Upload successful!'),
-          commitUrl: typeof parsed.commitUrl === 'string' ? parsed.commitUrl : undefined,
-          filesCommitted: Array.isArray(parsed.filesCommitted)
-            ? (parsed.filesCommitted as string[])
-            : undefined,
-        });
-        setImageSlots(Array(IMAGE_SLOTS.length).fill(null));
-        setSongSlots(Array(SONG_SLOTS.length).fill(null));
-        setSongTitles(Array(SONG_SLOTS.length).fill(''));
-        setSongArtists(Array(SONG_SLOTS.length).fill(''));
-        setStatsValues(Array(STATS_TILE_META.length).fill(''));
-      } else {
-        setResult({
-          type: 'error',
-          message: String(parsed.error ?? `Upload failed (HTTP ${res.status})`),
-          code: typeof parsed.code === 'string' ? parsed.code : undefined,
-        });
-      }
+      setImageSlots(Array(IMAGE_SLOTS.length).fill(null));
+      setSongSlots(Array(SONG_SLOTS.length).fill(null));
+      setSongTitles(Array(SONG_SLOTS.length).fill(''));
+      setSongArtists(Array(SONG_SLOTS.length).fill(''));
+      setStatsValues(Array(STATS_TILE_META.length).fill(''));
     } catch (err) {
       setResult({
         type: 'error',
@@ -257,6 +284,7 @@ export default function Uploader() {
       });
     } finally {
       setUploading(false);
+      setUploadProgress('');
     }
   };
 
@@ -496,6 +524,11 @@ export default function Uploader() {
                 <span className="text-slate-200 font-medium">
                   {formatBytes(totalBytes)}
                 </span>
+                {totalBytes > SAFE_BATCH_BYTES && (
+                  <span className="text-sky-400 ml-1">
+                    (auto-batched under {formatBytes(SAFE_BATCH_BYTES)} per request for Vercel)
+                  </span>
+                )}
               </div>
 
               <button
@@ -503,7 +536,7 @@ export default function Uploader() {
                 disabled={!canSubmit}
                 className="px-6 py-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:bg-slate-800 disabled:text-slate-500 text-sm font-semibold text-white transition cursor-pointer disabled:cursor-not-allowed"
               >
-                {uploading ? 'Uploading to GitHub...' : 'Upload & Commit'}
+                {uploading ? (uploadProgress || 'Uploading to GitHub...') : 'Upload & Commit'}
               </button>
             </div>
           </section>
